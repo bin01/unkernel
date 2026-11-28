@@ -22,6 +22,8 @@
 //!       import shared, with the largest maximum of its type); bit 4: the
 //!       host also offers the kernel's function table as env.table, which a
 //!       module may import to call kwemu functions (`Emit.callTable`).
+//!       Bits 8-12 (`cap_threshold_shift`): log2 of the compile threshold
+//!       the host asks for (1..30); 0 keeps the build's -Dkwemu-jit-threshold.
 //!       Called by kw_cpu_init (and kw_host_reset).
 //!   kw_host_jit_compile(ptr, len, slot: u32, flags: u32) -> i32
 //!       Compile the `len` bytes at `ptr` (a module importing env.memory,
@@ -67,7 +69,7 @@ const Block = kwemu.Block;
 pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 
 /// Table slots (stub functions) owned by kwemu.
-pub const npool = 1024;
+pub const npool = 8192;
 /// Module emit buffer.
 pub const buf_size = 32 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
@@ -94,6 +96,10 @@ pub const cap_table: u32 = 16;
 /// crypto translated inline). A host sets it only after validating a module
 /// with SIMD instructions (V8 on x86-64 needs SSE4.1).
 pub const cap_simd: u32 = 32;
+/// Bits 8-12 of the caps: log2 of the compile threshold the host asks for
+/// (0: the build's default).
+pub const cap_threshold_shift: u5 = 8;
+pub const cap_threshold_mask: u32 = 31;
 
 /// The host offers env.table (cap_table), so the ISA may translate ops into
 /// calls of kwemu functions (A64: `generic` ops). Set by every CPU's
@@ -185,7 +191,7 @@ pub const State = if (enabled) extern struct {
     /// Per pool entry: block index + 1 of each region member (0: none).
     /// A member that was re-decoded since is dead: its `st` no longer
     /// names this entry, and the region's code never enters it again.
-    members: [npool][max_members]u16,
+    members: [npool][max_members]u32,
     /// Per pool entry: the low 16 bits of each member's `op` when it was
     /// compiled (its code is that decode; see `noteHot`).
     member_op: [npool][max_members]u16,
@@ -257,6 +263,8 @@ fn askHost(st: *State) void {
         never
     else if (st.caps & cap_eager != 0)
         1
+    else if ((st.caps >> cap_threshold_shift) & cap_threshold_mask != 0)
+        std.math.clamp(@as(u32, 1) << @intCast(@min(29, (st.caps >> cap_threshold_shift) & cap_threshold_mask)), 1, ref_bit - 1)
     else
         std.math.clamp(options.jit_threshold, 1, ref_bit - 1);
 }
@@ -268,7 +276,7 @@ pub fn forgetHost(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     // Volatile stores: no memset import in the wasm object.
     const owner: *volatile [npool]u32 = &st.owner;
-    const members: *volatile [npool][max_members]u16 = &st.members;
+    const members: *volatile [npool][max_members]u32 = &st.members;
     for (0..npool) |i| {
         owner[i] = 0;
         for (0..max_members) |j| members[i][j] = 0;
@@ -383,7 +391,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
 
 noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     const i = b.jx.st & slot_mask;
-    const me: u16 = @intCast(blockIndex(cpu, b) + 1);
+    const me: u32 = @intCast(blockIndex(cpu, b) + 1);
     b.jx.st = never;
     for (cpu.priv.jit.members[i]) |m| {
         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
