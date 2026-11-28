@@ -23,7 +23,7 @@ const core = @import("../cpu/core.zig");
 const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
 pub const abi_version: u32 = 4;
-pub const cpu_size: usize = 9 << 20;
+pub const cpu_size: usize = 48 << 20;
 
 pub const Event = extern struct {
     kind: u32 = 0,
@@ -36,7 +36,7 @@ const page_shift = 12;
 const page_size: u64 = 1 << page_shift;
 const page_mask: u64 = page_size - 1;
 /// Exec TLB sets.
-const tlb_bits = 8;
+const tlb_bits = 11;
 const tlb_n = 1 << tlb_bits;
 /// Data TLB entries (read and write each). The JIT derives its index mask
 /// from the array length.
@@ -104,7 +104,7 @@ const ppn_mask: u64 = (1 << 44) - 1;
 
 /// Block table: 2-way set associative (a pair of hot blocks whose pcs
 /// collide must not evict each other forever).
-const nsets = 16384;
+const nsets = 65536;
 const nblocks = 2 * nsets;
 /// Op arena (16 bytes per op, 7 MiB). With 128K ops, node's startup
 /// filled it every ~2M instructions (about 270 resets per `npx --version`,
@@ -114,11 +114,11 @@ const nblocks = 2 * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024;
+const nops = 1792 * 1024;
 /// The tenured ring's size in ops (the nursery has the rest, 320K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
-pub const ten_default = 128 * 1024;
+pub const ten_default = 512 * 1024;
 /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
 /// ring position is that number modulo the ring's size, `opIndex`), so a
 /// number names one copy and a module's member check (jitcore.zig,
@@ -130,7 +130,7 @@ const ten_renumber: u32 = 0xf000_0000;
 /// reset: its pc, host and compile countdown stay (a re-decode of the same
 /// pc and host takes the countdown over), and it is never revalidated.
 pub const op_gone: u32 = std.math.maxInt(u32);
-const nmarks = 4096;
+const nmarks = 65536;
 const no_tgen = std.math.maxInt(u64);
 const mark_wild = std.math.maxInt(u64);
 
@@ -360,17 +360,40 @@ pub const Cpu = extern struct {
     /// unmap was flushed).
     pub fn icInvalidate(self: *Cpu, va: u64) void {
         const vpn = va >> page_shift;
+        self.priv.smc = 1;
+        if (self.hostPageOf(va)) |page| {
+            // Only decoded code can be stale, and the code-page filter knows
+            // which 64-byte chunks (the I-cache line CTR_EL0 gives) hold any:
+            // an IC IVAU of a line no block was decoded from (a guest JIT
+            // flushing code it has just written) retires nothing.
+            const m = self.markSlot(page);
+            if ((m.key != page | 1 and m.key != mark_wild) or m.mask & chunkMask(va & page_mask & ~@as(u64, 63), 64) == 0) return;
+            for (&self.priv.tlb_x) |*e| {
+                if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
+            }
+            return;
+        }
         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
             if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
         }
-        if (self.hostPageOf(va)) |page| {
-            if (self.isMarked(page)) {
-                for (&self.priv.tlb_x) |*e| {
-                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
-                }
-            }
+    }
+
+    /// Host address of the 64-byte line `va` is in, if `va` is mapped.
+    pub fn hostLineOf(self: *Cpu, va: u64) ?u64 {
+        const page = self.hostPageOf(va) orelse return null;
+        return page | (va & page_mask & ~@as(u64, 63));
+    }
+
+    /// IC IVAU by another CPU of the line at host address `line`
+    /// (`hostLineOf` there): if this CPU decoded code from that line,
+    /// retire the generations of every exec mapping of its page.
+    pub fn icInvalidateHost(self: *Cpu, line: u64) void {
+        const page = line & ~page_mask;
+        const m = self.markSlot(page);
+        if ((m.key != page | 1 and m.key != mark_wild) or m.mask & chunkMask(line & page_mask, 64) == 0) return;
+        for (&self.priv.tlb_x) |*e| {
+            if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
         }
-        self.priv.smc = 1;
     }
 
     /// Host address of the page mapped at `va` (any permission), without a
@@ -597,6 +620,7 @@ pub const Cpu = extern struct {
         if (m.key != page | 1 and m.key != mark_wild) return false;
         const bits = chunkMask(host & page_mask, len);
         if (m.mask & bits != 0) {
+            if (stats_on) self.priv.stats.op_hist[if (m.key == mark_wild) 143 else 142] += 1;
             m.mask &= ~bits;
             for (&self.priv.tlb_x) |*e| {
                 if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))

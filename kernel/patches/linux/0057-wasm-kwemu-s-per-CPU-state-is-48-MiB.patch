@@ -1,0 +1,40 @@
+From fa17c2c931038478760ceed3e2ed29eb9c00e690 Mon Sep 17 00:00:00 2001
+From: kernel-wasm <kernel-wasm@localhost>
+Date: Sat, 28 Nov 2026 07:06:02 +0000
+Subject: [PATCH] wasm: kwemu's per-CPU state is 48 MiB
+
+Bigger block table, op arena and code-page filter (kwemu: HotSpot).
+---
+ arch/wasm/include/asm/kw_emu.h | 2 +-
+ arch/wasm/kernel/smp.c         | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+index 7db679113..6d7e49616 100644
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -139,7 +139,7 @@ struct kw_event {
+  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+  * the decoded-block cache and its op arena, JIT bookkeeping.
+  */
+-#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE (48 * 1024 * 1024)
+ 
+ /*
+  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+index c9a2da166..f3cc821a2 100644
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -38,7 +38,7 @@ void __init kw_smp_init_cpus(void)
+ 	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
+ 
+ 	for (cpu = 1; cpu < n; cpu++) {
+-		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
++		/* kwemu's state (KW_CPU_SIZE, 48 MiB) for each further CPU. */
+ 		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
+ 		if (!kw_cpus[cpu]) {
+ 			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);
+-- 
+2.43.0
+

@@ -67,8 +67,8 @@ block is shaped is the ISA's (a64/tier.md).
   page are followed. A branch back to the block's start ends it, and such
   a self-loop re-enters without a lookup. A block never depends on a
   second page.
-- **Lookup.** A 2-way table of 32K blocks keyed by virtual pc, set
-  `((pc >> 1) ^ (pc >> 15)) & 16383`. The fast path is two compares: pc,
+- **Lookup.** A 2-way table of 128K blocks keyed by virtual pc, set
+  `((pc >> 1) ^ (pc >> 15)) & 65535`. The fast path is two compares: pc,
   and `tgen` against the generation of either entry of pc's exec-TLB set.
   The exec TLB is 2-way (256 sets), and every fill gets a fresh 64-bit
   generation. Both the 2-way exec TLB and that hash are needed: a 1-way
@@ -103,9 +103,10 @@ block is shaped is the ISA's (a64/tier.md).
   An interpreted self-loop that an interrupt ends still counts its passes
   towards the compile threshold (`loopDone`): under a stream of IPIs a hot
   loop otherwise never got compiled.
-- **Cache.** 32K block slots, 448K op slots (7 MiB of the 9 MiB
-  `KW_CPU_SIZE`). The op arena has a nursery (320K slots) where blocks
-  are decoded and a tenured ring (128K, `ten_default`) where a block's ops
+- **Cache.** 128K block slots, 1792K op slots (35 MiB of the 48 MiB
+  `KW_CPU_SIZE`; a quarter of each until 2026-11-28, a64/performance.md,
+  HotSpot). The op arena has a nursery (1280K slots) where blocks
+  are decoded and a tenured ring (512K, `ten_default`) where a block's ops
   are copied when it is compiled. When the nursery fills, only its ops
   are discarded: blocks keep their table entry with pc, host and compile
   countdown (`op_gone`), a re-decode of the same pc and host goes on
@@ -164,7 +165,7 @@ Eager mode (caps bit 2) compiles on first entry, for tests. Compiling
 everything eagerly is much slower for short programs (riscv64 guest: 13
 vs 110 MIPS); a64/performance.md has the thresholds tried.
 
-**Slots.** kwemu owns 1024 stub functions in the function table: no
+**Slots.** kwemu owns 8192 stub functions in the function table: no
 table growth and no allocator. A stub returns "handed back at op 0", so
 an empty slot is harmless. When all are in use a clock (second chance)
 evicts one. Slots are freed only from `run` between entries, never from
@@ -343,7 +344,7 @@ These imports exist only with `-Dkwemu-jit`. The kernel host is
 | `kw_host_jit_compile(ptr, len, slot, flags) -> i32` | Compile the module at `ptr` (imports `env.memory`, maybe `env.table`, exports `f`) synchronously with `new WebAssembly.Module` and `table.set` its `f` into `slot` (a BigInt for table64). 0 = installed, < 0 = failed (slot untouched, that block is never compiled). `flags` bit 0: `f(0, 0, 0, 0)` returns at once, and the host calls it once so V8 compiles it inside the compile window. |
 | `kw_host_jit_free(slot)` | Put back the stub that was there before the first compile, and drop the module. |
 
-kwemu's 1024 stubs are the last 1024 entries of the kernel's exported
+kwemu's 8192 stubs are the last 8192 entries of the kernel's exported
 `__indirect_function_table`, distinct in `vmlinux` and after the Binaryen
 lowering: check that again after changing link flags or Binaryen passes.
 `jit.ts` installs only into existing non-null slots, restores only slots

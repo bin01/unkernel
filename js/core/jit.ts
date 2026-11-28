@@ -153,6 +153,12 @@ export interface JitHostOptions {
 	 * CPU 0's host reads them (jitStatsFromMirror).
 	 */
 	mirror?: Float64Array;
+	/**
+	 * Interpreted instructions a block retires before kwemu compiles it, a
+	 * power of two (rounded down; caps bits 8-12). Default: the kernel's
+	 * build option (2^17), or UNKERNEL_JIT_THRESHOLD from the environment.
+	 */
+	threshold?: number;
 }
 
 const CAP_AVAILABLE = 1;
@@ -162,6 +168,18 @@ const CAP_SHARED = 8;
 const CAP_TABLE = 16;
 /** The engine compiles fixed-width SIMD: kwemu may emit v128 code. */
 const CAP_SIMD = 32;
+/** Bits 8-12: log2 of the compile threshold the host asks for (0: the kernel's default). */
+const CAP_THRESHOLD_SHIFT = 8;
+
+/** log2 of a compile threshold (1..29), or 0 for the kernel's default. */
+export function thresholdLog2(t?: number): number {
+	if (t === undefined) {
+		const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.UNKERNEL_JIT_THRESHOLD;
+		t = env ? Number(env) : undefined;
+	}
+	if (!t || !Number.isFinite(t) || t < 1) return 0;
+	return Math.min(29, Math.max(1, Math.floor(Math.log2(t))));
+}
 /**
  * A module whose function returns i8x16.popcnt(i8x16.splat(0)): engines
  * without SIMD (V8 on an x86-64 without SSE4.1) do not validate it.
@@ -305,7 +323,7 @@ export class JitHost {
 		}
 		const shared = typeof SharedArrayBuffer !== "undefined" && this.#opts.memory().buffer instanceof SharedArrayBuffer;
 		this.#simd ??= jitSimd();
-		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0);
+		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) | (thresholdLog2(this.#opts.threshold) << CAP_THRESHOLD_SHIFT);
 	}
 
 	compile(ptr: bigint | number, len: bigint | number, slot: number, flags = 0): number {

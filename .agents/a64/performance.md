@@ -467,3 +467,32 @@ bundle, boots interleaved.
 | Interpreter-loop work for cold code: fewer dispatch mispredicts, denser ops (2026-11-20, perf) | hot and cold code mispredict alike (Where the time goes, Per-unit costs); if every mispredict vanished, at most about 23% of `runOps`; L1/L2 misses on ops bound denser ops below 5% of `runOps` |
 | NZCV of hand-back paths through module helper functions | materialisation fell from 31% to 20% of module bytes, but regions took more members up to the buffer: module bytes unchanged, compile time +9%, time within noise |
 | Warm page members from 1/8 of the threshold instead of 1/4; closing a region after it was grown twice (2026-11-21, `test/app-bench.mjs`) | 1/8: 65.5% compiled and 5530 modules (1/4: 64.5%, 5370), but later `claude --help` runs +10.1% and +5.0% in two sessions on a busy host (load 5-9), against -1.8% at 1/4. Closing after two grows: 6407 modules against 6620, the rest unchanged (Where the time goes, Regions compiled again) |
+
+## HotSpot (javac, 2026-11-28)
+
+`javac` of one class under Temurin 21 (aarch64 Alpine, 1 CPU, 2 GiB; x86-64
+host, 4 vCPUs, Node 26): 2.7 G guest instructions, about 200 M block
+executions (13-17 instructions per block), a flat profile over `libjvm.so`
+and code HotSpot generates itself, half of it on the C1/C2 compiler
+threads; 62K IC IVAUs. Native takes 0.5 s.
+
+| Change | javac |
+| --- | --- |
+| Before (32K blocks, 448K ops, 1024 slots, 4096 marks, IC IVAU retires the page's generations unconditionally) | 20.7 s |
+| 128K blocks, 1792K ops, 8192 slots, 64K marks, 2048 exec-TLB sets, and IC IVAU retires a generation only when this CPU decoded code from the 64-byte line named (`icInvalidate`; on other CPUs through a ring of the lines, `epochCatchUp`) | 17.9 s |
+
+Before, the table evicted 2.7 M blocks (557 M instructions of compile
+countdown lost), the nursery reset 368 times and the IVAUs made 8.9 M
+blocks revalidate (227K after). The sizes were not measured one by one.
+
+Measured and without gain here (interleaved runs, noise about 5%):
+- Compile threshold 2^15: 22-25 s; 2^14: 31 s; 2^18 and 2^19: as 2^17.
+  JIT off: 20.4 s, so compiled code gives 12% on this workload.
+- Region size 1, 4 or 16; `--no-liftoff`.
+- Successor hints on each block (the last two successors, checked like a
+  table hit, their entries and first op loaded while the block runs).
+- 2 CPUs: 12.5-13.8 s before, 11.6-12.5 s after; 4 CPUs 11.1 and 10.5.
+
+The JVM's own flags matter more: `-XX:TieredStopAtLevel=1 -XX:+UseSerialGC`
+with AppCDS (`-XX:+AutoCreateSharedArchive -XX:SharedArchiveFile=...`)
+takes javac to 7.6-8.2 s on 1 CPU and 5.0 s on 2 (native: 0.25 s).

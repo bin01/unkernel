@@ -191,12 +191,35 @@ inline fn epochCheck(cpu: *Cpu) bool {
     if (!multi_cpu) return false;
     const e = epochNow();
     if (e == cpu.priv.a64.seen_epoch) return false;
-    epochCatchUp(cpu, e);
+    epochCatchUp(cpu);
     return true;
 }
-noinline fn epochCatchUp(cpu: *Cpu, e: u64) void {
+
+/// The lines IC IVAU named, by host address, at ring position epoch &
+/// (ivau_n - 1): entry i is written (under `ivau_lock`) before the epoch
+/// becomes i + 1. A CPU that catches up reads the entries between the
+/// epoch it saw and the current one and retires only the pages it decoded
+/// code from on those lines (its own code-page filter says so); when it is
+/// further behind than the ring holds, or an entry is 0 (an unmapped
+/// address), it retires everything. Entries and the epoch are read with
+/// atomic loads here (the poll in `epochNow` stays a plain load).
+const ivau_n = 4096;
+var ivau_ring: [ivau_n]u64 align(64) = @splat(0);
+var ivau_lock: u32 align(64) = 0;
+
+noinline fn epochCatchUp(cpu: *Cpu) void {
+    const seen = cpu.priv.a64.seen_epoch;
+    const e = @atomicLoad(u64, &code_epoch.v, .seq_cst);
     cpu.priv.a64.seen_epoch = e;
-    cpu.retireAll();
+    if (e -% seen > ivau_n / 2) return cpu.retireAll();
+    var i = seen;
+    while (i != e) : (i +%= 1) {
+        const line = @atomicLoad(u64, &ivau_ring[@intCast(i & (ivau_n - 1))], .seq_cst);
+        if (line == 0) return cpu.retireAll();
+        cpu.icInvalidateHost(line);
+    }
+    // Writers may have lapped the entries read above meanwhile.
+    if (@atomicLoad(u64, &code_epoch.v, .seq_cst) -% seen > ivau_n / 2) cpu.retireAll();
 }
 
 /// No interrupt pending and no code changed by another CPU (the poll at a
@@ -209,7 +232,12 @@ pub inline fn quiet(cpu: *Cpu) bool {
 /// IC IVAU of `va` (branch.icIvau, the reference and `generic` ops alike).
 pub fn icIvau(cpu: *Cpu, va: u64) void {
     if (multi_cpu) {
-        const old = @atomicRmw(u64, &code_epoch.v, .Add, 1, .seq_cst);
+        const line = cpu.hostLineOf(va) orelse 0;
+        while (@cmpxchgWeak(u32, &ivau_lock, 0, 1, .seq_cst, .seq_cst) != null) {}
+        const old = @atomicLoad(u64, &code_epoch.v, .seq_cst);
+        @atomicStore(u64, &ivau_ring[@intCast(old & (ivau_n - 1))], line, .seq_cst);
+        @atomicStore(u64, &code_epoch.v, old +% 1, .seq_cst);
+        @atomicStore(u32, &ivau_lock, 0, .seq_cst);
         // This CPU is current if it was before: it invalidates here.
         if (old == cpu.priv.a64.seen_epoch) cpu.priv.a64.seen_epoch = old +% 1;
     }
